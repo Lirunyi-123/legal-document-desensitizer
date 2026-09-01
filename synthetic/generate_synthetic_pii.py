@@ -14,7 +14,7 @@
   本模块负责注入合法值并自动标注期望（expect_masked / expect_kept）。
 
 输出（`python3 generate_synthetic_pii.py`，默认红队语料）：
-  测试/合成语料.jsonl —— 与测试/红队语料库.jsonl 同 schema，可直接喂 evaluate.py
+  tests/合成语料.jsonl —— 与 tests/红队语料库.jsonl 同 schema，可直接喂 evaluate.py
   --bio N：输出 BIO 训练语料（tokens + bio_labels，同 rizzo 格式）
 """
 
@@ -25,8 +25,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]   # legal-document-desensitizer/
-DEFAULT_REDTEAM = ROOT / '测试' / '合成语料.jsonl'
-DEFAULT_BIO = ROOT / '测试' / '合成语料_bio.jsonl'
+DEFAULT_REDTEAM = ROOT / 'tests' / '合成语料.jsonl'
+DEFAULT_BIO = ROOT / 'tests' / '合成语料_bio.jsonl'
 
 # --------------------------------------------------------------------------- #
 # 校验表（与 desensitize.py 逐项一致，保证"生成=可验证"）

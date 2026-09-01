@@ -4,6 +4,25 @@
 
 ---
 
+## 可移植性与文档一致性修复（2026-09-01）
+
+面向"克隆即用"的仓库卫生清理，不改变任何脱敏行为：
+
+- **SKILL.md 去除本机硬编码路径**：软链安装命令改为 `ln -s "$PWD/desensitize.py"`，
+  任何机器克隆后可直接照做；发布脚本引用同步更新为新位置。
+- **`测试/` 目录更名为 `tests/`**：规避中文路径在 CI / 跨平台 shell 下的坑；
+  `evaluate.py` 默认语料路径、`selfcheck.py` 文件清单、`.gitignore`、
+  `synthetic/generate_synthetic_pii.py` 及各文档引用同步更新。
+- **发布脚本归位**：`api-push.py`、`git-push-api.py` 移入 `scripts/dev/`，
+  仓库根目录只保留交付物。
+- **文档数字口径统一**：README / SKILL.md / docs/简介.md / docs/自检清单.md 的
+  测试与评测数字统一为当前实测值（单元测试 217 项 OK；红队 105 个实体
+  召回 100%、误报 0；合成语料 2873 个实体召回 99.34%、precision 1.0），
+  自检清单的 HEAD 校验改为以 `git log origin/main -1` 为准。
+  CHANGELOG 与复盘报告等历史记录保持原样。
+
+---
+
 ## v5.3 缺陷修复与一致性升级（2026-08-13）
 
 - **docx 表格结构修复**：读取与写回统一为"逐单元格段落"展平，修复含表格

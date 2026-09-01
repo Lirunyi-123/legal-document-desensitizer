@@ -51,7 +51,7 @@ def required_files():
     files = [
         'desensitize.py', 'evaluate.py', 'llm_layer.py', 'ner_interface.py',
         'test_desensitize.py', 'test_llm_layer.py', 'SKILL.md', 'README.md',
-        os.path.join('测试', '红队语料库.jsonl'),
+        os.path.join('tests', '红队语料库.jsonl'),
     ]
     missing = [f for f in files if not os.path.exists(f)]
     return (not missing, f'缺失 {missing}' if missing else f'{len(files)} 个文件齐全')

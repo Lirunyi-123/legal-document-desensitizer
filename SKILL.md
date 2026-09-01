@@ -5,10 +5,9 @@ runAs: subagent
 allowed-tools: Bash, Read, Write, Grep, Glob
 ---
 
-> **本地副本同步规则**：本文件由项目
-> `/Users/lirunyi/Downloads/法律文书脱敏工具/legal-document-desensitizer/SKILL.md`
-> 全量同步而来。常规升级只推送到 GitHub（`git-push-api.py --sync-local`），
-> **不**主动更新本本地副本；仅在用户明确指示"更新本地 skill"时，才重新全量同步。
+> **本地副本同步规则**：本文件为 GitHub 仓库 `legal-document-desensitizer` 中的
+> `SKILL.md` 全量副本。常规升级只推送到 GitHub（`scripts/dev/git-push-api.py --sync-local`），
+> **不**主动更新本地副本；仅在用户明确指示"更新本地 skill"时，才重新全量同步。
 
 # 法律文书脱敏工具 (Legal Document Desensitization)
 
@@ -71,8 +70,7 @@ desensitize decrypt -f 映射表.enc -o 映射表.md
 pip3 install -r requirements.txt
 
 # 2. 软链为全局命令（~/.local/bin 已在 PATH 且免 sudo）
-ln -s /Users/lirunyi/Downloads/法律文书脱敏工具/legal-document-desensitizer/desensitize.py \
-  ~/.local/bin/desensitize
+ln -s "$PWD/desensitize.py" ~/.local/bin/desensitize
 # （v5.1 起软链启动已修复：工具会按 realpath 定位自身目录，
 #   不再出现"软链方式 OCR 不可用"的问题）
 
@@ -113,7 +111,7 @@ desensitize restore -f 判决书_desensitized.docx -m 映射表.enc -o 还原.do
 
 ## 开发与发布（git-push 等）
 
-> 代码提交、GitHub API 推送（`git-push-api.py`）、api-push、打包与发布相关
+> 代码提交、GitHub API 推送（`scripts/dev/git-push-api.py`）、api-push、打包与发布相关
 > 流程见 [`docs/开发与发布.md`](docs/开发与发布.md)。
 
 ## 输入
@@ -335,14 +333,14 @@ python3 desensitize.py restore -f 起诉状_desensitized.docx -m 映射表.enc -
 ## 红队评测 evaluate
 
 ```bash
-python3 evaluate.py                          # 77 个用例，per-tag P/R/F1 + support
-python3 evaluate.py -c 测试/合成语料.jsonl    # v3.0：合成语料基线（数百条，自动标注期望）
+python3 evaluate.py                          # 105 个实体用例，per-tag P/R/F1 + support
+python3 evaluate.py -c tests/合成语料.jsonl    # v3.0：合成语料基线（数千实体，自动标注期望）
 python3 evaluate.py --report 评测报告.md      # 输出 Markdown 报告
 ```
 
-语料库：`测试/红队语料库.jsonl`（19 类结构化数据 + 负样本，可自行增删）；
+语料库：`tests/红队语料库.jsonl`（19 类结构化数据 + 负样本，可自行增删）；
 v3.0 起可用 `python3 synthetic/generate_synthetic_pii.py -n 300` 生成
-`测试/合成语料.jsonl`（合法校验值 + 自动填期望），把语料扩到数百条。
+`tests/合成语料.jsonl`（合法校验值 + 自动填期望），把语料扩到数百条。
 每次修改规则后运行一次，作为质量回归基线。
 
 **v3.0 补充：评测口径升级为 entity-level per-tag P/R/F1 + support**
@@ -350,7 +348,7 @@ v3.0 起可用 `python3 synthetic/generate_synthetic_pii.py -n 300` 生成
 - 分类型 precision / recall / F1 + support（样本数），外加 MICRO（总体）
   与 MACRO（类型平均）汇总——规则层最怕误伤，precision/F1 才是
   "改保守了还是改漏了"的量化指标；每次改规则跑双基线对比
-- 实测基线：红队 77 条 100% 召回、误报 0；合成语料 300 条召回 99.76%、precision 1.0
+- 实测基线：红队 105 个实体 100% 召回、误报 0；合成语料 2873 个实体召回 99.34%、precision 1.0
 
 ## 本地 NER 层（可选）
 

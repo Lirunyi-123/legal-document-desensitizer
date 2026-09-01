@@ -5,7 +5,7 @@
 =========================================
 
 用法：
-    python3 evaluate.py                          # 跑默认语料库（测试/红队语料库.jsonl）
+    python3 evaluate.py                          # 跑默认语料库（tests/红队语料库.jsonl）
     python3 evaluate.py -c 我的语料.jsonl         # 指定语料库
     python3 evaluate.py --all-dates              # 全量日期模式
     python3 evaluate.py --report 评测报告.md      # 输出 Markdown 报告
@@ -129,8 +129,8 @@ class FullPipeline:
 
 def main():
     parser = argparse.ArgumentParser(description='法律文书脱敏规则层红队评测')
-    parser.add_argument('-c', '--corpus', default=os.path.join('测试', '红队语料库.jsonl'),
-                        help='语料库路径（默认 测试/红队语料库.jsonl）')
+    parser.add_argument('-c', '--corpus', default=os.path.join('tests', '红队语料库.jsonl'),
+                        help='语料库路径（默认 tests/红队语料库.jsonl）')
     parser.add_argument('--all-dates', action='store_true',
                         help='使用 --all-dates 全量日期模式评测')
     parser.add_argument('--report', help='输出 Markdown 报告路径')

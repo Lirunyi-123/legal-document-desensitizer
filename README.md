@@ -124,6 +124,7 @@ printf '原告：陈建国，男，身份证号110101198001011232，手机138001
 make install        # 安装依赖（jieba 必装；docx/pdf/xlsx/加密为可选）
 make link           # 软链为全局命令 desensitize（~/.local/bin 须在 PATH）
 make selfcheck      # 一键自检：文件 / 测试 / 评测 / 还原全过即可放心用
+make install-skill  # 可选：把 SKILL.md 注册为本机 skill
 
 # 单文件脱敏（txt / docx / pdf / xlsx / 图片）
 desensitize mask -f 合同.docx

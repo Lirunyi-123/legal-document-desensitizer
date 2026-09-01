@@ -121,10 +121,12 @@ printf '原告：陈建国，男，身份证号110101198001011232，手机138001
 ## 快速开始
 
 ```bash
-pip install -r requirements.txt        # jieba 必装；docx/pdf/xlsx/加密为可选
+make install        # 安装依赖（jieba 必装；docx/pdf/xlsx/加密为可选）
+make link           # 软链为全局命令 desensitize（~/.local/bin 须在 PATH）
+make selfcheck      # 一键自检：文件 / 测试 / 评测 / 还原全过即可放心用
 
 # 单文件脱敏（txt / docx / pdf / xlsx / 图片）
-python3 desensitize.py mask -f 合同.docx
+desensitize mask -f 合同.docx
 python3 desensitize.py mask -f 判决书.pdf --pdf-redact -o 脱敏.pdf   # 真·涂黑 PDF
 python3 desensitize.py mask -f 银行流水.xlsx --table-aware --review   # 银行流水列感知
 
@@ -150,7 +152,7 @@ python3 desensitize.py mask -f 扫描件.pdf -o 涂黑.pdf
 
 ```bash
 # 一次性安装为全局命令（~/.local/bin 已在 PATH 且免 sudo）
-ln -s "$PWD/desensitize.py" ~/.local/bin/desensitize
+make link
 
 # 之后直接使用（本机执行，零网络请求）
 desensitize mask -f 判决书.docx --review --encrypt-mapping

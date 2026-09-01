@@ -4,7 +4,7 @@
 SKILL_NAME := legal-document-desensitizer
 SKILL_DIR  ?= $(HOME)/.codex/skills/$(SKILL_NAME)
 
-.PHONY: help install install-skill test evaluate selfcheck
+.PHONY: help install install-skill link test evaluate selfcheck
 
 help: ## 显示可用命令
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -12,6 +12,10 @@ help: ## 显示可用命令
 
 install: ## 安装 Python 依赖（jieba / docx / PDF / xlsx / 加密）
 	pip3 install -r requirements.txt
+
+link: ## 软链为全局命令 desensitize（~/.local/bin 须在 PATH）
+	ln -sf "$(CURDIR)/desensitize.py" "$(HOME)/.local/bin/desensitize"
+	@echo "已链接：$(HOME)/.local/bin/desensitize -> $(CURDIR)/desensitize.py"
 
 install-skill: ## 把 SKILL.md 注册为本机 skill（默认 $(SKILL_DIR)）
 	mkdir -p "$(SKILL_DIR)"

@@ -66,16 +66,16 @@ desensitize decrypt -f 映射表.enc -o 映射表.md
 ### 一次性安装（终端）
 
 ```bash
-# 1. 安装依赖（jieba 必装；docx/pdf/xlsx/加密按需，本机已装全）
-pip3 install -r requirements.txt
+# 1. 安装依赖（jieba 必装；docx/pdf/xlsx/加密按需）
+make install            # 等价 pip3 install -r requirements.txt
 
 # 2. 软链为全局命令（~/.local/bin 已在 PATH 且免 sudo）
-ln -s "$PWD/desensitize.py" ~/.local/bin/desensitize
+make link               # 等价 ln -sf "$PWD/desensitize.py" ~/.local/bin/desensitize
 # （v5.1 起软链启动已修复：工具会按 realpath 定位自身目录，
 #   不再出现"软链方式 OCR 不可用"的问题）
 
 # 3. 验证
-desensitize --help
+make selfcheck          # 或：desensitize --help
 ```
 
 ### 标准本地流程（零上传闭环）

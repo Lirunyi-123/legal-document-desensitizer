@@ -82,7 +82,9 @@ FULL_PROMPT_TEMPLATE = """你是一个严谨的法律文书脱敏专家。下面
 2. 地址：精确到门牌号/小区的地址（即使没有"省市区"完整层级，如"望京西园四区410楼""滨江大道88弄3号"）
 3. 案情敏感细节：涉及个人隐私（疾病、婚外情、欠债原因等）、商业秘密、不宜公开的具体事实，替换为 [案情细节] 或概括性占位符
 4. 金额：规则层遗漏的大额金额
-5. 其他敏感信息：账号、证件号、特定私密信息等
+5. 机构名：政府监管机构及其简称（如"东海生态局"）、业主单位（如"XX发电厂"）、鉴定机构等规则层未覆盖的机构名称
+6. 地名：可据以定位案件的地域专名，如市县名、港口、岛屿、海域名称（注意：单独出现的"海""海域"等通用词不要替换）
+7. 其他敏感信息：账号、证件号、许可证/报告编号、船舶名称、特定私密信息等
 
 ## 硬性要求（违反任何一条即视为失败）
 - 只替换敏感内容，其余文字必须逐字保留，包括标点、换行、空格
@@ -133,6 +135,9 @@ def call_llm(prompt: str, config: LLMConfig) -> str:
             'model': config.model,
             'prompt': prompt,
             'stream': False,
+            # v5.4：关闭思维链输出（qwen3 等推理模型）。思维链会把
+            # 响应拖慢几十倍且混入 thinking 文本；旧版 Ollama 会忽略该字段。
+            'think': False,
             'options': {'temperature': 0.0},
         }
         headers = {'Content-Type': 'application/json'}
@@ -288,10 +293,16 @@ def reorder_merged_mapping(mappings: List[Mapping],
 def full_desensitize(text: str, config: LLMConfig,
                      mask_all_dates: bool = False,
                      secure: bool = False,
-                     bare_names: bool = True) -> Tuple[MaskResult, List[str]]:
+                     bare_names: bool = True,
+                     passes: int = 1) -> Tuple[MaskResult, List[str]]:
     """完整脱敏流水线：规则层 → LLM 层 → 合并映射。
 
     LLM 不可用/输出不合格时抛 LLMLayerError，由调用方决定是否回退。
+
+    passes（v5.4 新增）：LLM 轮数。1 = 单轮（默认，行为与旧版一致）；
+    >=2 时把脱敏结果再次交给 LLM 复查，捕捉第一轮漏网的实体
+    （长文档跨段落的名称、OCR 错字变体等）。复查轮无新增实体时提前结束。
+    每轮输出仍受 validate_llm_output 失败安全校验，占位符跨轮保持一致。
     """
     d = (SecureDesensitizer(security_level='strict', mask_all_dates=mask_all_dates,
                             bare_names=bare_names)
@@ -299,33 +310,46 @@ def full_desensitize(text: str, config: LLMConfig,
                                      bare_names=bare_names))
     rule_result = d.mask(text)
 
-    prompt = build_full_prompt(rule_result.text)
-    response = call_llm(prompt, config)
-    llm_masked, items = parse_full_response(response)
-    warnings = validate_llm_output(rule_result.text, llm_masked, items)
-
-    valid_items = [it for it in items if it['replacement'] in llm_masked]
-
     merged = list(rule_result.mapping)
-    for it in valid_items:
-        # v5.3 修复：count 取原始值在规则层文本中的出现次数，
-        # 而非占位符在 LLM 输出中的次数（后者会把规则层同占位符也算进去）
-        item_count = rule_result.text.count(it['original'])
-        merged.append(Mapping(
-            original=it['original'],
-            replacement=it['replacement'],
-            type=it['type'],
-            count=item_count,
-            order=len(merged) + 1,
-        ))
+    current_text = rule_result.text
+    all_warnings: List[str] = []
+    stats_add: dict = {}
+    total_new = 0
+
+    for pass_idx in range(max(1, passes)):
+        prompt = build_full_prompt(current_text)
+        response = call_llm(prompt, config)
+        llm_masked, items = parse_full_response(response)
+        warnings = validate_llm_output(current_text, llm_masked, items)
+        all_warnings.extend(warnings)
+
+        valid_items = [it for it in items if it['replacement'] in llm_masked]
+        if pass_idx > 0 and not valid_items:
+            break  # 复查轮未发现遗漏，提前结束
+
+        for it in valid_items:
+            # count 取该轮输入文本中原始值的出现次数，
+            # 而非占位符在 LLM 输出中的次数（后者会把已有同占位符也算进去）
+            item_count = current_text.count(it['original'])
+            merged.append(Mapping(
+                original=it['original'],
+                replacement=it['replacement'],
+                type=it['type'],
+                count=item_count,
+                order=len(merged) + 1,
+            ))
+            stats_add[it['type']] = stats_add.get(it['type'], 0) + item_count
+            total_new += 1
+        current_text = llm_masked
+
     merged = reorder_merged_mapping(merged, text)
 
     stats = dict(rule_result.stats)
-    for it in valid_items:
-        stats[it['type']] = stats.get(it['type'], 0) + rule_result.text.count(
-            it['original'])
-    stats['LLM层补充项'] = len(valid_items)
+    for typ, n in stats_add.items():
+        stats[typ] = stats.get(typ, 0) + n
+    stats['LLM层补充项'] = total_new
+    stats['LLM轮次'] = max(1, passes)
     stats['总脱敏项数'] = len(merged)
     stats['总替换次数'] = sum(m.count for m in merged)
 
-    return MaskResult(text=llm_masked, mapping=merged, stats=stats), warnings
+    return MaskResult(text=current_text, mapping=merged, stats=stats), all_warnings

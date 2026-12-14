@@ -1080,6 +1080,7 @@ class Desensitizer:
         text = self._mask_credit_code_bare(text)  # 统一社会信用代码（无标签，9开头18位）
         text = self._mask_case_number(text)     # 案号
         text = self._mask_land_plot_number(text)  # 地块编号（余政储出(2012)81号地块）
+        text = self._mask_doc_number(text)      # 许可证/报告/证书编号（v5.4）
         text = self._mask_license_plate(text)  # 车牌号
         if self._mask_all_dates:
             text = self._mask_date(text)        # 全部"年月日"日期
@@ -1089,6 +1090,7 @@ class Desensitizer:
         text = self._mask_platform_counterparty(text)  # v3.4：支付平台前缀交易对手
         text = self._mask_slash_account(text)  # v3.5：账号/户名 与 支付宝掩码账号/户名
         text = self._mask_company_name(text)   # 公司名
+        text = self._mask_agency(text)         # 政府机构名（监督管理局/海警局等，v5.4）
         text = self._mask_bank_branch(text)    # v3.5：银行分支机构名（分行/支行/本级…）
         text = self._mask_project_name(text)   # 项目名称（公司名之后，避免吞掉公司简称）
         text = self._mask_address(text)        # 地址
@@ -1113,6 +1115,7 @@ class Desensitizer:
         text = self._mask_credit_code_bare(text)
         text = self._mask_case_number(text)
         text = self._mask_land_plot_number(text)
+        text = self._mask_doc_number(text)      # v5.4：许可证/报告编号
         text = self._mask_license_plate(text)
         if self._mask_all_dates:
             text = self._mask_date(text)
@@ -1122,6 +1125,7 @@ class Desensitizer:
         text = self._mask_platform_counterparty(text)
         text = self._mask_slash_account(text)
         text = self._mask_company_name(text)
+        text = self._mask_agency(text)         # v5.4：政府机构名
         text = self._mask_bank_branch(text)
         text = self._mask_project_name(text)
         text = self._mask_address(text)
@@ -1794,7 +1798,21 @@ class Desensitizer:
 
     def _mask_case_number(self, text: str) -> str:
         """案号：(2024)京0108民初12345号 / （2025）浙民终123号 / OCR 空格版
-        "杭余民初字第 1819号" — 排除年月日误匹配；只容忍行内空格，不跨换行"""
+        "杭余民初字第 1819号" — 排除年月日误匹配；只容忍行内空格，不跨换行
+
+        v5.4：括号扩展到 〔〕【】［］（检察院文号与 OCR 常见，如
+        "嘉检民公诉〔2025〕3号"）。〔【［类括号不出现在普通行文中，
+        因此允许带 0~8 字机关前缀；圆括号案号沿用原有宽松写法。
+        """
+        # 〔年份〕/【年份】/［年份］ 文号（含机关前缀，如"嘉检民公诉〔2025〕3号"）
+        text = self._safe_replace(
+            text,
+            r'[\u4e00-\u9fa5]{0,8}[【〔［][ \t]*\d{4}[ \t]*[】〕］]'
+            r'[ \t]*[\u4e00-\u9fa5\d]{1,12}[ \t]*号',
+            '[案号]',
+            '案号'
+        )
+        # 圆括号 / 无括号年份案号（原有写法）
         return self._safe_replace(
             text,
             r'[（(]?[ \t]*\d{4}[ \t]*[）)]?[ \t]*(?![年月日])'
@@ -1803,6 +1821,56 @@ class Desensitizer:
             '[案号]',
             '案号'
         )
+
+    def _mask_doc_number(self, text: str) -> str:
+        """许可证/检测报告/证书编号：编号为2023200087 / 编号2202J-043 → 编号为[编号]
+
+        v5.4 新增。保留"编号为"前缀，仅替换编号本体。
+        身份证/银行卡/信用代码等已在更早规则中替换，此处只匹配"编号"上下文中
+        残留的 8 位以上字母数字串。
+        """
+        def replacer(m):
+            code = m.group(2)
+            if code in self._replaced:
+                self._counts[code] = self._counts.get(code, 0) + 1
+                self._stats['编号'] = self._stats.get('编号', 0) + 1
+                return m.group(1) + self._replaced[code][0]
+            self._record(code, '[编号]', '编号')
+            return m.group(1) + '[编号]'
+
+        return re.sub(
+            r'(编号[为：:]?[ \t]*)([A-Za-z0-9][A-Za-z0-9\-]{6,}[A-Za-z0-9])',
+            replacer,
+            text
+        )
+
+    def _mask_agency(self, text: str) -> str:
+        """政府机构名：XX监督管理局/管理局/海警局/生态环境局 → [机构]（v5.4 新增）
+
+        覆盖公益诉讼、行政处罚文书中的监管机关（如
+        "生态环境部太湖流域东海海域生态环境监督管理局"）及其缩写
+        （如"嘉海警（平）"）。
+        """
+        text = self._safe_replace(
+            text,
+            r'[\u4e00-\u9fa5]{4,30}?(?:监督管理局|监督管理分局|监督局|管理局)',
+            '[机构]',
+            '机构'
+        )
+        text = self._safe_replace(
+            text,
+            r'[\u4e00-\u9fa5]{2,12}?(?:海警局|海洋局|生态环境局)',
+            '[机构]',
+            '机构'
+        )
+        # 海警系统缩写（行政处罚决定书文号中常见，如"嘉海警（平）"）
+        text = self._safe_replace(
+            text,
+            r'[\u4e00-\u9fa5]{1,4}海警[（(][\u4e00-\u9fa5][）)]',
+            '[机构]',
+            '机构'
+        )
+        return text
 
     def _mask_land_plot_number(self, text: str) -> str:
         """地块编号：余政储出(2012)81号地块 / 余政储出(2012)81地块 → [地块编号]"""
@@ -3302,6 +3370,35 @@ def _ocr_bin_selftest(bin_path: str = None) -> bool:
         return False
 
 
+def clean_ocr_text(text: str) -> str:
+    """清洗 OCR 文本：合并把实体劈成两段的硬换行（v5.4 新增）。
+
+    扫描件 OCR 在每行末尾插入换行，导致"宁波海\\n通公司"这类实体被劈开，
+    规则层（按设计不跨换行匹配）与 LLM 层都难以识别。本函数把
+    "前后均为中文/数字/常用标点的单换行"合并掉，保留空行作为段落分隔，
+    并清除中文之间、中文与数字之间、数字与货币单位之间的噪声空格。
+
+    只应用于 OCR 产出的文本（Vision OCR 结果、--ocr 标志、_ocr 文件名），
+    不应用于正常排版的文本（会误合并有语义的换行）。
+    """
+    # 保护段落分隔（连续两个以上换行）与页分隔符
+    text = re.sub(r'\n[ \t]*\n+', '\x00PARA\x00', text)
+    text = re.sub(r'(={3,}PAGE \d+={3,})',
+                  lambda m: '\x00PARA\x00' + m.group(1) + '\x00PARA\x00', text)
+    # 合并单换行：前后均为中日韩字符、数字、字母或常用标点时直接拼接
+    cjk = '\\u4e00-\\u9fff\\u3400-\\u4dbf0-9A-Za-z%°\'"′″（）()【】〔〕［］《》、，。；：？！·—-'
+    text = re.sub(f'(?<=[{cjk}])\\n(?=[{cjk}])', '', text)
+    # 中文之间的空格、中文与数字之间的空格（OCR 识别噪声）
+    text = re.sub(r'(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])', '', text)
+    text = re.sub(r'(?<=[\u4e00-\u9fff])[ \t]+(?=\d)', '', text)
+    text = re.sub(r'(?<=\d)[ \t]+(?=[\u4e00-\u9fff])', '', text)
+    # 数字与货币/数量单位之间的空格
+    text = re.sub(r'(?<=\d)[ \t]+(?=元|万|千|亿|立方|米|号|楼|层)', '', text)
+    # 恢复段落分隔与页分隔符，并折叠多余空行
+    text = text.replace('\x00PARA\x00', '\n\n')
+    return re.sub(r'\n{3,}', '\n\n', text)
+
+
 def _ocr_image_with_vision(filepath: str):
     """图片文件（.png/.jpg/.jpeg 等）→ macOS Vision OCR 提取文本（或 None）。"""
     if not _ensure_ocr_bin():
@@ -3315,7 +3412,8 @@ def _ocr_image_with_vision(filepath: str):
     if ret.returncode != 0:
         return None
     text = ret.stdout.decode('utf-8', errors='replace')
-    return text.strip() if text.strip() else None
+    text = text.strip()
+    return clean_ocr_text(text) if text else None
 
 
 def _ocr_pdf_with_vision(filepath: str):
@@ -3352,7 +3450,8 @@ def _ocr_pdf_with_vision(filepath: str):
         if ret.returncode != 0:
             return None
         text = ret.stdout.decode('utf-8', errors='replace')
-        return text.strip() if text.strip() else None
+        text = text.strip()
+        return clean_ocr_text(text) if text else None
     finally:
         import shutil
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -5454,6 +5553,9 @@ def main():
     mask_parser.add_argument('--security-level', default='strict', choices=['strict', 'high', 'standard'],
                              help='安全等级：strict/high（启用纵深防御）、standard（默认，无额外内存清理）')
     mask_parser.add_argument('--no-sanitize-filename', action='store_true', default=False, help='禁用输出文件名自动脱敏')
+    mask_parser.add_argument('--ocr', action='store_true', default=False,
+                             help='输入为 OCR 文本（.txt）时启用断行清洗：合并把实体劈成两段的硬换行；'
+                                  '文件名含 _ocr 时自动启用。内置 Vision OCR 的结果始终自动清洗')
     mask_parser.add_argument('--all-dates', action='store_true', default=False,
                              help='把文中所有"年月日"日期也替换为 [日期]（默认只处理出生日期）')
     mask_parser.add_argument('--no-bare-names', action='store_true', default=False,
@@ -5553,6 +5655,9 @@ def main():
                              help='云端 API Key（OpenAI 兼容 API；也可用环境变量 LLM_API_KEY）')
     full_parser.add_argument('--llm-timeout', type=int, default=180,
                              help='LLM 调用超时（秒）')
+    full_parser.add_argument('--llm-passes', type=int, default=1,
+                             help='v5.4：LLM 轮数。1=单轮（默认）；2=脱敏后再复查一遍，'
+                                  '捕捉第一轮漏网的实体（长文书建议 2）')
     full_parser.add_argument('--offline', action='store_true', default=False,
                              help='v5.0：严格本地模式——仅允许本地 Ollama'
                                   '（端点须为本机），云端 API 直接中止')
@@ -5646,6 +5751,18 @@ def main():
                 raise
     else:
         text = sys.stdin.read()
+
+    # v5.4：OCR 文本断行清洗（--ocr 显式启用，或 .txt 文件名含 _ocr 自动启用；
+    # 内置 Vision OCR 结果已在 _ocr_*_with_vision 内自动清洗）
+    if args.command in ('mask', 'scan') and text:
+        is_ocr = getattr(args, 'ocr', False) or (
+            hasattr(args, 'file') and args.file
+            and os.path.splitext(args.file)[1].lower() == '.txt'
+            and '_ocr' in os.path.basename(args.file))
+        if is_ocr:
+            text = clean_ocr_text(text)
+            if sys.stderr.isatty():
+                print('🧹 已启用 OCR 文本清洗（合并硬换行）', file=sys.stderr)
 
     d = Desensitizer(mask_all_dates=getattr(args, 'all_dates', False),
                      bare_names=not getattr(args, 'no_bare_names', False))
@@ -5807,7 +5924,8 @@ def main():
                 text, config,
                 mask_all_dates=getattr(args, 'all_dates', False),
                 secure=getattr(args, 'secure', False),
-                bare_names=not getattr(args, 'no_bare_names', False))
+                bare_names=not getattr(args, 'no_bare_names', False),
+                passes=getattr(args, 'llm_passes', 1))
         except LLMLayerError as e:
             sys.exit(f'❌ LLM 层失败：{e}\n'
                      '   已中止，未生成"完整脱敏"输出（避免产出未经验证的脱敏文档）。\n'

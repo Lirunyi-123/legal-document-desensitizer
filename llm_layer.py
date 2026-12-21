@@ -85,6 +85,9 @@ FULL_PROMPT_TEMPLATE = """你是一个严谨的法律文书脱敏专家。下面
 5. 机构名：政府监管机构及其简称（如"东海生态局"）、业主单位（如"XX发电厂"）、鉴定机构等规则层未覆盖的机构名称
 6. 地名：可据以定位案件的地域专名，如市县名、港口、岛屿、海域名称（注意：单独出现的"海""海域"等通用词不要替换）
 7. 其他敏感信息：账号、证件号、许可证/报告编号、船舶名称、特定私密信息等
+8. 管辖法院与仲裁机构名称（v5.5 新增）：合同管辖条款、仲裁条款、案件受理句中出现的具体法院/仲裁机构全称，
+   如"杭州市西湖区人民法院""宁波海事法院""杭州仲裁委员会"——可据以定位案件，必须整体替换为
+   [审理法院] 或 [仲裁机构]。注意：泛指司法机关的"法院"二字本身、以及司法解释来源的"最高人民法院"不要替换。
 
 ## 硬性要求（违反任何一条即视为失败）
 - 只替换敏感内容，其余文字必须逐字保留，包括标点、换行、空格
@@ -92,6 +95,8 @@ FULL_PROMPT_TEMPLATE = """你是一个严谨的法律文书脱敏专家。下面
 - 占位符沿用语义格式：[当事人丙]、[地址]、[案情细节]、[金额] 等；不要使用星号或"某某"
 - 已有的 [占位符]（如 [当事人甲（原告）]、[身份证号]）不得改动
 - 如果没有任何剩余敏感信息，原样输出全文，补充映射表为空表
+- 只要正文里做了任何一处替换，补充映射表的 JSON 数组里就必须有对应条目，绝不能正文改了却输出空表 []
+  - original 必须是从输入文本中**原样摘出的连续字符串**（不带多余空格、不含已有 [占位符]），replacement 与正文里使用的占位符完全一致
 
 ## 输出格式（严格按此格式）
 ```
@@ -290,6 +295,138 @@ def reorder_merged_mapping(mappings: List[Mapping],
     return result
 
 
+def _infer_items_from_alignment(src: str, out: str) -> List[dict]:
+    """v5.5 兜底：从 LLM 输入/输出差异反推映射条目（锚点分段法）。
+
+    qwen 系模型常见的毛病：正文里明明把敏感词换成了 [占位符]，
+    却在「补充映射表」里输出空数组 []（或漏写部分条目）。
+
+    方法：按 [占位符] 把 out 切成"普通文字段 + 占位符"序列，普通文字段
+    作为锚点在原文（忽略空白差异）中依次定位。相邻两个锚点之间，
+    若 out 侧恰好只含一个占位符（无其它文字），则原文侧这段就是它的
+    原始值。不调用 SequenceMatcher——它会把占位符里的"法院"与原文
+    "人民法院"错误对齐，把占位符劈开。
+    """
+    tokens = []   # ('lit', text) 或 ('ph', placeholder)
+    last = 0
+    for m in re.finditer(r'\[[^\[\]]+\]', out):
+        if m.start() > last:
+            tokens.append(('lit', out[last:m.start()]))
+        tokens.append(('ph', m.group(0)))
+        last = m.end()
+    if last < len(out):
+        tokens.append(('lit', out[last:]))
+
+    # 原文去空白索引：norm 文本 + 每个字符对应的原文位置
+    norm_chars, orig_idx = [], []
+    for idx, ch in enumerate(src):
+        if not ch.isspace():
+            norm_chars.append(ch)
+            orig_idx.append(idx)
+    norm_src = ''.join(norm_chars)
+
+    # 依次定位所有非空文字锚点
+    anchors = []   # (token_index, orig_start, orig_end)
+    cursor = 0
+    for ti, (kind, val) in enumerate(tokens):
+        if kind != 'lit':
+            continue
+        key = ''.join(c for c in val if not c.isspace())
+        if not key:
+            continue
+        p = norm_src.find(key, cursor)
+        if p == -1:
+            # 该段锚点在原文里找不到（被 LLM 改写/删除），跳过它，
+            # 后续锚点仍能对齐（宁可少推几条也不猜错位置）
+            continue
+        anchors.append((ti, orig_idx[p], orig_idx[p + len(key) - 1] + 1))
+        cursor = p + len(key)
+
+    inferred = []
+    for k in range(len(anchors) - 1):
+        ti_cur, _, end_pos = anchors[k]
+        ti_next, start_pos, _ = anchors[k + 1]
+        between = tokens[ti_cur + 1:ti_next]
+        phs = [v for kind, v in between if kind == 'ph']
+        other_lit = ''.join(v for kind, v in between
+                            if kind == 'lit' and v.strip())
+        orig = src[end_pos:start_pos].strip()
+        if (len(phs) == 1 and not other_lit and len(orig) >= 2
+                and '[' not in orig and ']' not in orig and orig != phs[0]):
+            inferred.append({'original': orig, 'replacement': phs[0],
+                             'type': '语义补充'})
+    return inferred
+
+
+# v5.5：LLM 补充条目的原始值若是纯通用词，直接替换会造成过度脱敏
+# （如把全文所有"律师"都换成占位符）。这类词本身不指向特定实体，跳过。
+_GENERIC_ORIGINALS = {
+    '公司', '律师', '法院', '检察院', '先生', '女士', '原告', '被告',
+    '合同', '人民币', '身份证', '手机', '电话', '地址', '法官', '书记员',
+}
+
+
+def _apply_items_deterministic(text: str, items: List[dict]
+                               ) -> Tuple[str, List[dict], List[str]]:
+    """v5.5：不信任 LLM 输出的正文，只取映射条目，在输入文本上做确定性替换。
+
+    背景：LLM 重写正文时经常引入隐形改动——在数字与汉字之间加空格、
+    吞掉占位符之间的文字（如"周明律师（某律所）"被输出成
+    "[委托代理人][公司]）"，"律师"二字丢失）。这些改动不影响脱敏效果，
+    但会让 restore 还原往返校验失败（Fail Closed，整份不产出）。
+
+    修复策略：LLM 只负责"发现"（哪些原始值该换成哪个占位符），
+    正文由本函数按映射确定性生成——未命中部分与输入逐字节一致，
+    还原校验天然通过，LLM 的正文改写错误被彻底隔离。
+
+    返回 (新文本, 实际应用的条目[含 count], 告警列表)。
+    """
+    warnings: List[str] = []
+    applied: List[dict] = []
+    new_text = text
+
+    # 长者优先，避免短原始值先替换破坏长原始值（如"海通"先于"宁波海通公司"）
+    for it in sorted(items, key=lambda x: -len(x['original'])):
+        orig, repl = it['original'], it['replacement']
+        if len(orig) < 2:
+            warnings.append(f'映射条目 {orig!r} 过短，已忽略')
+            continue
+        if orig in _GENERIC_ORIGINALS:
+            warnings.append(f'映射条目 {orig!r} 是通用词，替换会误伤正文，已忽略')
+            continue
+
+        # 每条目替换前重算占位符区间（上一条替换可能改变长度），
+        # 落在既有占位符内部的出现一律跳过（防嵌套破坏）
+        out: List[str] = []
+        idx = 0
+        count = 0
+        while True:
+            spans = [(m.start(), m.end())
+                     for m in re.finditer(r'\[[^\[\]]+\]', new_text)]
+            p = new_text.find(orig, idx)
+            if p == -1:
+                out.append(new_text[idx:])
+                break
+            if any(p < pe and p + len(orig) > ps for ps, pe in spans):
+                out.append(new_text[idx:p + len(orig)])
+                idx = p + len(orig)
+                continue
+            out.append(new_text[idx:p])
+            out.append(repl)
+            idx = p + len(orig)
+            count += 1
+        new_text = ''.join(out)
+
+        if count == 0:
+            warnings.append(
+                f'映射条目 {orig!r} 在文中未出现（或仅在占位符内），'
+                '已忽略（疑似 LLM 幻觉）')
+            continue
+        applied.append({'original': orig, 'replacement': repl,
+                        'type': it['type'], 'count': count})
+    return new_text, applied, warnings
+
+
 def full_desensitize(text: str, config: LLMConfig,
                      mask_all_dates: bool = False,
                      secure: bool = False,
@@ -324,23 +461,32 @@ def full_desensitize(text: str, config: LLMConfig,
         all_warnings.extend(warnings)
 
         valid_items = [it for it in items if it['replacement'] in llm_masked]
+        # v5.5 兜底：LLM 正文已替换、映射表却为空或漏项时，按对齐差异补齐
+        seen_orig = {it['original'] for it in valid_items}
+        for it in _infer_items_from_alignment(current_text, llm_masked):
+            if it['original'] not in seen_orig:
+                valid_items.append(it)
+                seen_orig.add(it['original'])
         if pass_idx > 0 and not valid_items:
             break  # 复查轮未发现遗漏，提前结束
 
-        for it in valid_items:
-            # count 取该轮输入文本中原始值的出现次数，
-            # 而非占位符在 LLM 输出中的次数（后者会把已有同占位符也算进去）
-            item_count = current_text.count(it['original'])
+        # v5.5：不采用 LLM 输出的正文（可能夹带空格增删/吞字等隐形改写），
+        # 只取映射条目，在当前文本上确定性替换，保证还原往返校验通过。
+        new_text, applied, det_warnings = _apply_items_deterministic(
+            current_text, valid_items)
+        all_warnings.extend(det_warnings)
+
+        for it in applied:
             merged.append(Mapping(
                 original=it['original'],
                 replacement=it['replacement'],
                 type=it['type'],
-                count=item_count,
+                count=it['count'],
                 order=len(merged) + 1,
             ))
-            stats_add[it['type']] = stats_add.get(it['type'], 0) + item_count
+            stats_add[it['type']] = stats_add.get(it['type'], 0) + it['count']
             total_new += 1
-        current_text = llm_masked
+        current_text = new_text
 
     merged = reorder_merged_mapping(merged, text)
 

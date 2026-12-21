@@ -301,5 +301,65 @@ class TestV53LLMFixes(unittest.TestCase):
         self.assertIn('不得误匹配', masked)
 
 
+class TestV55DeterministicLLM(unittest.TestCase):
+    """v5.5：LLM 只负责"发现"，正文由确定性替换生成。"""
+
+    def _run_with_mock(self, text, resp_text):
+        with mock.patch('llm_layer.call_llm', return_value=resp_text):
+            return full_desensitize(text, LLMConfig(model='mock'),
+                                    bare_names=False, passes=1)
+
+    def test_whitespace_rewrite_ignored_restore_exact(self):
+        """LLM 给数字加空格也不影响产出：未命中部分逐字节保留，还原无损。"""
+        text = '借款人张三于2024年3月15日借款50万元，身份证号330106198203154512。'
+        resp = ('### 脱敏后文本\n'
+                '借款人[当事人丙]于 2024 年 3 月 15 日借款 [金额]，身份证号 [身份证号]。\n\n'
+                '### 补充映射表\n'
+                '[{"original": "张三", "replacement": "[当事人丙]", "type": "人名"}]')
+        result, _ = self._run_with_mock(text, resp)
+        self.assertIn('于2024年3月15日', result.text)   # LLM 加的空格未混入
+        self.assertNotIn('张三', result.text)
+        restored = restore_text(result.text,
+                                parse_mapping_text(result.to_json()))
+        self.assertEqual(restored, text)
+
+    def test_empty_mapping_table_inferred_by_alignment(self):
+        """正文已替换、映射表输出 [] 时，按对齐差异补齐映射并生效。"""
+        text = '如发生争议，由杭州市西湖区人民法院管辖。'
+        resp = ('### 脱敏后文本\n'
+                '如发生争议，由[审理法院]管辖。\n\n'
+                '### 补充映射表\n[]')
+        result, _ = self._run_with_mock(text, resp)
+        self.assertNotIn('杭州市西湖区人民法院', result.text)
+        self.assertIn('[审理法院]', result.text)
+        restored = restore_text(result.text,
+                                parse_mapping_text(result.to_json()))
+        self.assertEqual(restored, text)
+
+    def test_generic_word_ignored(self):
+        """纯通用词（如"律师"）不作为 LLM 补充替换目标，避免误伤正文。"""
+        text = '原告张三委托律师处理纠纷，律师费用自理。'
+        resp = ('### 脱敏后文本\n原告[当事人丙]委托[角色]处理纠纷。\n\n'
+                '### 补充映射表\n'
+                '[{"original": "张三", "replacement": "[当事人丙]", "type": "人名"},'
+                '{"original": "律师", "replacement": "[角色]", "type": "其他"}]')
+        result, warnings = self._run_with_mock(text, resp)
+        self.assertIn('律师处理纠纷，律师费用自理', result.text)
+        self.assertTrue(any('通用词' in w for w in warnings))
+
+
+class TestV55TitleSuffix(unittest.TestCase):
+    def test_title_suffix_kept_and_restorable(self):
+        """"周明律师"不能把"律师"吞进占位符而映射只记"周明"。"""
+        text = '甲方的委托代理人周明律师（浙江天册律师事务所）参与起草。'
+        r = Desensitizer(bare_names=False).mask(text)
+        self.assertIn('律师（', r.text)
+        self.assertNotIn('周明', r.text)
+        self.assertNotIn('浙江天册', r.text)
+        from desensitize import parse_mapping_text, restore_text
+        self.assertEqual(
+            restore_text(r.text, parse_mapping_text(r.to_json())), text)
+
+
 if __name__ == '__main__':
     unittest.main()

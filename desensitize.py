@@ -628,10 +628,12 @@ _COMPANY_LEAD_WORDS = (
     '微信 告知 收到 通过 均由 扣押 冻结 查封 系该 本案 涉案 相关 包括 其中 以及 其下 '
     # v4.1：银行流水摘要（"代发工资 杭州云杉科技有限公司"→只留公司名）
     '代发工资 转账支出 转账收入 转账 代发 消费 收入 支出 转入 转出 存入 取现 '
-    '退款 利息 手续费 摘要'
+    '退款 利息 手续费 摘要 '
+    # v5.5：称谓词误吞（"周明律师（浙江天册律师事务所"→只留律所名）
+    '律师 法官 代理人'
 ).split()
 
-_COMPANY_FUNCTION_CHARS = set('与和及的由将为在原对把被于而是且或并从向给在若因关于以等之其该此各每')
+_COMPANY_FUNCTION_CHARS = set('与和及的由将为在原对把被于而是且或并从向给在若因关于以等之其该此各每（(')
 
 # v2.8：修剪后仍含这些上下文词的公司名视为误匹配（"该公司/原告公司/微信告知…"）
 _COMPANY_JUNK_WORDS = (
@@ -1941,9 +1943,18 @@ class Desensitizer:
             role_raw = m.group(1)
             role = re.sub(r'[ \t]', '', role_raw)   # "审 判 员"→"审判员"
             raw_name = m.group(2)                   # 可能含 OCR 空格
-            name = re.sub(r'[ \t]', '', raw_name)   # 校验/归一化用
-            name_start = m.end() - len(raw_name)
             tail = ''
+            # v5.5：候选名尾部的称谓后缀（先生/女士/同志/律师/法官）不属于
+            # 姓名，退回占位符之后保留。否则正文吞掉后缀而映射只记姓名，
+            # 还原时后缀丢失（"周明律师"→[委托代理人]，"律师"二字没了）。
+            m_title = re.search(r'(先生|女士|同志|律师|法官)$', raw_name)
+            if m_title and len(re.sub(r'[ \t]', '', raw_name)) \
+                    > len(m_title.group(1)) + 1:
+                tail = m_title.group(1)
+                raw_name = raw_name[:-len(m_title.group(1))]
+            name = re.sub(r'[ \t]', '', raw_name)   # 校验/归一化用
+            name_start = m.end() - len(m_title.group(1) if m_title and tail
+                                       else '') - len(raw_name)
             if not self._is_plausible_role_name(name, text[name_start + len(name):]):
                 # 候选可能吞了尾部动词/虚词（"彭静娴诉""张旭到""张旭未有"）：
                 # 回退取更短的名字，尾部原文保留在占位符之后
@@ -1960,7 +1971,7 @@ class Desensitizer:
                             and self._is_plausible_role_name(
                                 cand, text[name_start + len(cand):])):
                         name = cand
-                        tail = blocked
+                        tail = blocked + tail
                         ok = True
                 if not ok:
                     for cut in (1, 2):
@@ -1973,7 +1984,7 @@ class Desensitizer:
                                 and self._is_plausible_role_name(
                                     cand, text[name_start + len(cand):])):
                             name = cand
-                            tail = removed
+                            tail = removed + tail
                             ok = True
                             break
                 if not ok:

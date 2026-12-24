@@ -270,7 +270,8 @@ _COMPOUND_SURNAMES = set(
 # 以姓氏开头但不是人名的常见词（避免把"陈述""范围""金额"等误当人名）
 _BARE_NAME_BLACKLIST = set(
     (
-    '陈述 陈设 陈列 陈旧 陈规 陈词 陈年 陈腐 陈情 陈诉 陈案 '
+    '陈述 陈设 陈列 陈旧 陈规 陈词 陈年 陈腐 陈情 陈诉 陈案 双方 '
+    '向原 向被 由原 由被 对被 给原 给被 '
     '支付宝 财付通 云闪付 银联 翼支付 京东支付 平安付 易宝支付 微信转账 微信红包 '  # v3.4 支付平台
     '温馨提示 温馨 连续交易 连续 便捷 快捷 '  # v3.10 流水页脚词（温馨/连续 非人名）
     '王国 王子 王后 王位 王权 王法 王八 王室 王朝 王宫 王储 '
@@ -630,15 +631,19 @@ _COMPANY_LEAD_WORDS = (
     '代发工资 转账支出 转账收入 转账 代发 消费 收入 支出 转入 转出 存入 取现 '
     '退款 利息 手续费 摘要 '
     # v5.5：称谓词误吞（"周明律师（浙江天册律师事务所"→只留律所名）
-    '律师 法官 代理人'
+    '律师 法官 代理人 '
+    # v5.6：长上下文句误吞（"该款项系原告对第三人杭州星辰..."→剥到"杭州星辰"）
+    '款项 系'
 ).split()
 
-_COMPANY_FUNCTION_CHARS = set('与和及的由将为在原对把被于而是且或并从向给在若因关于以等之其该此各每（(')
+_COMPANY_FUNCTION_CHARS = set('与和及的由将为在原对把被于而是且或并从向给在若因关于以等之其该此各每（(但')
 
 # v2.8：修剪后仍含这些上下文词的公司名视为误匹配（"该公司/原告公司/微信告知…"）
 _COMPANY_JUNK_WORDS = (
     '原告', '被告', '微信', '告知', '收到', '通过', '该公司', '本公司', '本局',
     '相关', '本案', '涉案', '上述', '以及', '其中', '系该',
+    # v5.6：普通叙述句尾巴被简称正则误当公司（"案款项未进入公司"）
+    '进入', '款项未', '账户', '不知情',
 )
 
 
@@ -937,6 +942,123 @@ class EntityResolver:
 # 脱敏规则引擎
 # ============================================================
 
+def build_alignment_mapping(original_text: str, masked_text: str,
+                            orig_info: dict) -> List[Mapping]:
+    """v5.6：用普通文字锚点把最终脱敏文本与原文对齐，直接构建每处一行的映射。
+
+    背景：旧版 `_build_event_mapping` 依赖各规则 pass 手工记录的
+    `(pos, orig, ph)` 事件坐标回放。部分 pass 记录的是原文坐标、部分记录
+    中间文本坐标，个别规则只 `_record` 未 `_record_event`（如 `_mask_doc_number`），
+    导致映射顺序错位或缺项，restore 还原串位（金额/身份证/邮箱张冠李戴）。
+
+    本方法不依赖事件坐标：占位符之间的普通文字片段在原文中按顺序原样存在，
+    依次定位作为锚点；相邻锚点之间的原文片段就是要切给中间那几个占位符的
+    内容，用已知的 original→placeholder 集合精确切分，并按其在最终文本中
+    的位置顺序赋 order（1..N）。调用前请保证 orig_info 含全部
+    {original: (placeholder, type)}。
+
+    若完整性自检失败（任一非空文字段在原文定位失败、任一切分段无法精确切分、
+    或占位符计数不一致），返回空列表 []，由调用方回退旧逻辑。
+    """
+    from collections import Counter
+
+    ph2origs = {}
+    for orig, (ph, typ) in orig_info.items():
+        ph2origs.setdefault(ph, set()).add(orig)
+    for k in ph2origs:
+        ph2origs[k] = sorted(ph2origs[k], key=len, reverse=True)
+
+    toks = []
+    last = 0
+    for m in re.finditer(r'\[[^\[\]]+\]', masked_text):
+        if m.start() > last:
+            toks.append(('lit', masked_text[last:m.start()]))
+        toks.append(('ph', m.group(0)))
+        last = m.end()
+    if last < len(masked_text):
+        toks.append(('lit', masked_text[last:]))
+
+    anchors = {}
+    cursor = 0
+    for ti, (kind, val) in enumerate(toks):
+        if kind == 'lit' and val:
+            p = original_text.find(val, cursor)
+            if p == -1:
+                return []
+            anchors[ti] = (p, p + len(val))
+            cursor = p + len(val)
+
+    def solve_chunk(ph_list, chunk):
+        memo = {}
+
+        def rec(idx, pos):
+            key = (idx, pos)
+            if key in memo:
+                return memo[key]
+            if idx == len(ph_list):
+                res = [] if pos == len(chunk) else None
+                memo[key] = res
+                return res
+            cands = ph2origs.get(ph_list[idx], [])
+            found = None
+            for cand in cands:
+                if chunk.startswith(cand, pos):
+                    rest = rec(idx + 1, pos + len(cand))
+                    if rest is not None:
+                        found = [cand] + rest
+                        break
+            if found is None:
+                # 容忍空白差异（如 OCR 空格姓名记录为去空格 canonical）
+                for cand in cands:
+                    c_ns = cand.replace(' ', '').replace('\t', '')
+                    for end in range(pos + 1, len(chunk) + 1):
+                        seg_ns = chunk[pos:end].replace(' ', '').replace('\t', '')
+                        if seg_ns == c_ns:
+                            rest = rec(idx + 1, end)
+                            if rest is not None:
+                                found = [chunk[pos:end]] + rest
+                                break
+                    if found is not None:
+                        break
+            memo[key] = found
+            return found
+        return rec(0, 0)
+
+    anchor_idx = sorted(anchors.keys())
+    segments = [(-1, anchor_idx[0] if anchor_idx else None)]
+    for a, b in zip(anchor_idx, anchor_idx[1:]):
+        segments.append((a, b))
+    if anchor_idx:
+        segments.append((anchor_idx[-1], None))
+
+    rows = []
+    for a, b in segments:
+        start = 0 if a == -1 else anchors[a][1]
+        end = len(original_text) if b is None else anchors[b][0]
+        chunk = original_text[start:end]
+        ph_slice = toks[a + 1:(b if b is not None else len(toks))]
+        ph_list = [v for kind, v in ph_slice if kind == 'ph']
+        if not ph_list:
+            if chunk:
+                return []   # 原文有残留未脱敏片段？不应发生（锚点之间全是占位符）
+            continue
+        sol = solve_chunk(ph_list, chunk)
+        if sol is None:
+            return []
+        for orig, ph in zip(sol, ph_list):
+            typ = (orig_info.get(orig) or (None, '其他'))[1]
+            rows.append(Mapping(original=orig, replacement=ph, type=typ,
+                                count=1, order=len(rows) + 1))
+
+    # 自检：每个占位符的文本出现次数必须与映射条目严格相等
+    cnt_text = Counter(v for k, v in toks if k == 'ph')
+    cnt_map = Counter(m.replacement for m in rows)
+    if cnt_text != cnt_map:
+        return []
+
+    return rows
+
+
 class Desensitizer:
     """法律文书脱敏器 — 规则引擎层"""
 
@@ -1080,6 +1202,7 @@ class Desensitizer:
         text = self._mask_credit_code(text)     # 统一社会信用代码（带"信用代码"上下文）
         text = self._mask_bank_card(text)       # 14-20位纯数字银行账号
         text = self._mask_credit_code_bare(text)  # 统一社会信用代码（无标签，9开头18位）
+        text = self._mask_vehicle_and_property_cert(text)  # VIN/发动机号/产权证号（v5.6）
         text = self._mask_case_number(text)     # 案号
         text = self._mask_land_plot_number(text)  # 地块编号（余政储出(2012)81号地块）
         text = self._mask_doc_number(text)      # 许可证/报告/证书编号（v5.4）
@@ -1093,6 +1216,7 @@ class Desensitizer:
         text = self._mask_slash_account(text)  # v3.5：账号/户名 与 支付宝掩码账号/户名
         text = self._mask_company_name(text)   # 公司名
         text = self._mask_agency(text)         # 政府机构名（监督管理局/海警局等，v5.4）
+        text = self._mask_standalone_court(text) # 独占一行的抬头法院（v5.6）
         text = self._mask_bank_branch(text)    # v3.5：银行分支机构名（分行/支行/本级…）
         text = self._mask_project_name(text)   # 项目名称（公司名之后，避免吞掉公司简称）
         text = self._mask_address(text)        # 地址
@@ -1115,6 +1239,7 @@ class Desensitizer:
         text = self._mask_credit_code(text)
         text = self._mask_bank_card(text)
         text = self._mask_credit_code_bare(text)
+        text = self._mask_vehicle_and_property_cert(text)
         text = self._mask_case_number(text)
         text = self._mask_land_plot_number(text)
         text = self._mask_doc_number(text)      # v5.4：许可证/报告编号
@@ -1128,6 +1253,7 @@ class Desensitizer:
         text = self._mask_slash_account(text)
         text = self._mask_company_name(text)
         text = self._mask_agency(text)         # v5.4：政府机构名
+        text = self._mask_standalone_court(text)
         text = self._mask_bank_branch(text)
         text = self._mask_project_name(text)
         text = self._mask_address(text)
@@ -1135,8 +1261,12 @@ class Desensitizer:
 
     def _finalize(self, text: str) -> MaskResult:
         """构建映射表与统计（mask / mask_with_ner 共用）。"""
-        # 按"实际替换事件 + 最终文本位置"生成每处一行映射，保证 restore 无损配对
-        mapping = self._build_event_mapping()
+        # v5.6：优先用最终文本 ↔ 原文锚点对齐生成精确映射（不依赖事件坐标）
+        mapping = build_alignment_mapping(
+            self._original_text, text, self._replaced)
+        if not mapping:
+            # 对齐自检未通过时回退旧的事件回放逻辑
+            mapping = self._build_event_mapping()
         if not mapping:
             # 兜底：事件缺失时退回"扫描原文位置"或"唯一值 + 首次出现顺序"
             seq = self._scan_occurrences(self._original_text)
@@ -1658,7 +1788,7 @@ class Desensitizer:
         """邮箱地址 - 使用a-zA-Z避免匹配中文字符"""
         return self._safe_replace(
             text,
-            r'[A-Za-z0-9.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+',
+            r'[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+',
             '[邮箱]',
             '邮箱'
         )
@@ -1814,14 +1944,16 @@ class Desensitizer:
             '[案号]',
             '案号'
         )
-        # 圆括号 / 无括号年份案号（原有写法）
+        # 圆括号案号（v5.6：括号改为必填——无括号 4 位数字会误吞门牌号
+        # "花木路1883弄四季雅苑88号"；并排除"不动产权"证书号）
         return self._safe_replace(
             text,
-            r'[（(]?[ \t]*\d{4}[ \t]*[）)]?[ \t]*(?![年月日])'
+            r'[（(][ \t]*\d{4}[ \t]*[）)][ \t]*(?![年月日])'
             r'[\u4e00-\u9fa5]{1,10}[ \t]*\d{0,6}[ \t]*'
             r'[\u4e00-\u9fa5]{0,6}[ \t]*\d{1,6}[ \t]*号',
             '[案号]',
-            '案号'
+            '案号',
+            validate=lambda s: '不动产权' not in s
         )
 
     def _mask_doc_number(self, text: str) -> str:
@@ -1874,6 +2006,26 @@ class Desensitizer:
         )
         return text
 
+    def _mask_standalone_court(self, text: str) -> str:
+        """判决书/裁定书抬头中独占一行的法院名称 → [审理法院]（v5.6 新增）。
+
+        只匹配整行只有法院名的格式（如"北京市朝阳区人民法院"独占首行），
+        正文句内提及的法院仍按既有设计留给语义层/审阅清单。
+        """
+        pat = re.compile(
+            r'^[ \t]*([\u4e00-\u9fa5]{2,20}(?:人民法院|人民法庭))[ \t]*$',
+            re.M)
+        out_lines = []
+        for line in text.split('\n'):
+            if re.fullmatch(r'[ \t]*[\u4e00-\u9fa5]{2,20}(?:人民法院|人民法庭)[ \t]*', line):
+                name = line.strip()
+                self._record(name, '[审理法院]', '法院')
+                self._record_event(text.find(name), name, '[审理法院]')
+                out_lines.append('[审理法院]')
+            else:
+                out_lines.append(line)
+        return '\n'.join(out_lines)
+
     def _mask_land_plot_number(self, text: str) -> str:
         """地块编号：余政储出(2012)81号地块 / 余政储出(2012)81地块 → [地块编号]"""
         return self._safe_replace(
@@ -1884,6 +2036,33 @@ class Desensitizer:
             '地块编号'
         )
 
+    def _mask_vehicle_and_property_cert(self, text: str) -> str:
+        """车辆识别代号(VIN)、发动机号、不动产权证号（v5.6 新增）。
+
+        强标签上下文（"车辆识别代号LSG..."、"发动机号18K4..."、"不动产权证书号：沪…"），
+        不误伤普通编号，并先于案号规则执行，避免产权证号里的"（2021）"被案号误吞。
+        """
+        specs = (
+            (r'车辆识别代号[：:]?[ \t]*', r'[A-HJ-NPR-Z0-9]{17}(?![A-Za-z0-9])', '车辆识别代号'),
+            (r'发动机号[：:]?[ \t]*', r'[A-Za-z0-9]{6,20}(?![A-Za-z0-9])', '发动机号'),
+            (r'不动产权证书号[：:]?[ \t]*', r'[^，,。；;\n]{4,40}?号', '不动产权证号'),
+        )
+        for label_pat, code_pat, typ in specs:
+            ph = f'[{typ}]'
+            pat = re.compile(r'(' + label_pat + r')(' + code_pat + r')')
+            shift = [0]
+
+            def rep(m, ph=ph, typ=typ):
+                code = m.group(2)
+                self._record(code, ph, typ)
+                self._record_event(m.start(2) + shift[0], code, ph)
+                out = m.group(1) + ph   # 标签前缀原样保留，不被占位符吞掉
+                shift[0] += len(out) - len(m.group(0))
+                return out
+
+            text = pat.sub(rep, text)
+        return text
+
     def _mask_license_plate(self, text: str) -> str:
         """车牌号：粤B88888 / 京A12345 等格式 — 1个汉字省份简称+1个字母城市代码+5-6位字母数字。
 
@@ -1892,7 +2071,7 @@ class Desensitizer:
         """
         return self._safe_replace(
             text,
-            r'(?<![A-Za-z0-9])[\u4e00-\u9fa5][A-Z][A-Z0-9]{5,6}(?![\dA-Za-z])',
+            r'(?<![A-Za-z0-9])[\u4e00-\u9fa5][A-Z][·]?[A-Z0-9]{5,6}(?![\dA-Za-z])',
             '[车牌号]',
             '车牌号'
         )
@@ -2497,6 +2676,15 @@ class Desensitizer:
         for pos, end, name in reversed(kept):
             if text[pos:end] != name:
                 continue
+            # v5.6：上下文防护——介词+原/被（"向原"后接"告"即"向原告"）、
+            # 落在已有占位符内部（如 [合同甲方] 里的"甲方"）一律不替换。
+            if name[-1] in '原被' and text[end:end + 1] == '告':
+                continue
+            if (len(name) == 2 and name[0] in '向由原对给从为'
+                    and name[1] in '原被'):
+                continue
+            if _inside_placeholder(text, pos):
+                continue
             _, placeholder = self._resolver.resolve_person(name, '')
             self._record(name, placeholder, '人名')
             self._record_event(pos, name, placeholder)
@@ -2747,7 +2935,7 @@ class Desensitizer:
              # v3.0：无标签形状仍特异但须过出生日期/校验码门槛（strict=True）
              'strict': True},
             {'type': '邮箱',
-             'pattern': r'[A-Za-z0-9.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+',
+             'pattern': r'[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+',
              'handler': self._mask_email},
             {'type': '手机号',
              'pattern': r'(?<!\d)(1[3-9]\d{9})(?!\d)',
@@ -2793,16 +2981,17 @@ class Desensitizer:
              'handler': self._mask_credit_code_bare, 'group': 1, 'validate': credit_confidence,
              'value_group': 1, 'strict': False},
             {'type': '案号',
-             'pattern': r'[（(]?[ \t]*\d{4}[ \t]*[）)]?[ \t]*(?![年月日])'
+             'pattern': r'[（(][ \t]*\d{4}[ \t]*[）)][ \t]*(?![年月日])'
                         r'[\u4e00-\u9fa5]{1,10}[ \t]*\d{0,6}[ \t]*'
                         r'[\u4e00-\u9fa5]{0,6}[ \t]*\d{1,6}[ \t]*号',
-             'handler': self._mask_case_number},
+             'handler': self._mask_case_number,
+             'validate': lambda s: '不动产权' not in s},
             {'type': '地块编号',
              'pattern': r'[\u4e00-\u9fa5]{1,4}储出[ \t]*[（(][ \t]*\d{4}[ \t]*[）)]'
                         r'[ \t]*\d+[ \t]*号?[ \t]*地块?',
              'handler': self._mask_land_plot_number},
             {'type': '车牌号',
-             'pattern': r'(?<![A-Za-z0-9])[\u4e00-\u9fa5][A-Z][A-Z0-9]{5,6}(?![\dA-Za-z])',
+             'pattern': r'(?<![A-Za-z0-9])[\u4e00-\u9fa5][A-Z][·]?[A-Z0-9]{5,6}(?![\dA-Za-z])',
              'handler': self._mask_license_plate, 'value_group': 0},
             {'type': '出生日期',
              'pattern': r'((?:出生日期|出生年月|生日|出生于|生于)\s*[：:]?\s*)(\d{4}年\d{1,2}月\d{1,2}日)|(\d{4}年\d{1,2}月\d{1,2}日)\s*(?:出生|生)',

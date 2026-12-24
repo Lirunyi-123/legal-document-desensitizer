@@ -2552,5 +2552,49 @@ class TestV53FailClosed(unittest.TestCase):
                 _resolve_mapping_decrypt_password(args, mapping), 'old-key')
 
 
+class TestV56MappingFidelity(unittest.TestCase):
+    """v5.6：还原配对精确性（不依赖事件坐标）与实战文书误伤/漏脱回归。"""
+
+    def setUp(self):
+        self.d = Desensitizer(bare_names=True)
+
+    def _roundtrip_exact(self, text):
+        r = self.d.mask(text)
+        self.assertEqual(restore_text(r.text, r.mapping), text)
+
+    def test_mixed_amounts_restore_exact(self):
+        """同占位符 [金额] 对应多个不同原始值且交错出现时，还原不能串位。"""
+        text = ('借款850,000元，诉讼费12,300元、保全费4,770元及保全担保费1,700元，'
+                '又还50,000元，再借850,000元，合计300元。')
+        self._roundtrip_exact(text)
+
+    def test_doc_number_and_email_underscore_mapped(self):
+        """编号规则产生的 [编号] 必须在映射里；下划线邮箱完整脱敏。"""
+        text = ('合同编号：JK-2023-1020-089，联系邮箱 linzhixia_1992@163.com，'
+                '车牌号沪A·8D666。')
+        r = self.d.mask(text)
+        self.assertIn('[编号]', r.text)
+        self.assertNotIn('linzhixia', r.text)
+        self.assertNotIn('沪A', r.text)
+        self.assertEqual(restore_text(r.text, r.mapping), text)
+
+    def test_preposition_and_word_not_person(self):
+        """向原告/向被告/双方 不得被裸人名启发式切碎。"""
+        text = ('被告向原告借款，向原告还款，双方签订借款合同。'
+                '第三人杭州星辰网络科技有限公司对外投资。')
+        r = self.d.mask(text)
+        self.assertIn('向原告借款', r.text)
+        self.assertIn('双方签订', r.text)
+        self.assertNotIn('杭州星辰', r.text)
+        self.assertEqual(restore_text(r.text, r.mapping), text)
+
+    def test_address_number_not_case_number(self):
+        """门牌号 1883弄…88号 不得被无括号案号正则吞掉；产权证号不误判案号。"""
+        text = '房产位于花木路1883弄四季雅苑88号1层，证号为沪（2021）浦字第056789号。'
+        r = self.d.mask(text)
+        self.assertNotIn('花木路[案号]', r.text)
+        self.assertEqual(restore_text(r.text, r.mapping), text)
+
+
 if __name__ == '__main__':
     unittest.main()

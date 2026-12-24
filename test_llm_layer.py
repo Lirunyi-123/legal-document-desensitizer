@@ -272,7 +272,7 @@ class TestV53LLMFixes(unittest.TestCase):
         self.assertEqual([m.order for m in out], [1, 2, 3])
 
     def test_repeated_original_full_roundtrip(self):
-        """同一 LLM 原始值多次出现：count=2，合并映射还原逐字节一致。"""
+        """同一 LLM 原始值多次出现：每处一行记录，合并映射还原逐字节一致。"""
         text = '原告自述曾因婚外情与配偶争吵，婚外情对象为同事。'
         with mock.patch('llm_layer.call_llm',
                         side_effect=self._fake(
@@ -280,8 +280,10 @@ class TestV53LLMFixes(unittest.TestCase):
             result, warnings = full_desensitize(text, self.config)
         self.assertEqual(warnings, [])
         item = [m for m in result.mapping if m.original == '婚外情']
-        self.assertEqual(len(item), 1)
-        self.assertEqual(item[0].count, 2)
+        # v5.6 起 full 合并映射统一为"每处一行、count=1"（与规则层一致），
+        # 配对顺序按文本出现位置严格对齐；校验总次数与无损还原即可。
+        self.assertEqual(len(item), 2)
+        self.assertEqual(sum(m.count for m in item), 2)
         self.assertEqual(result.stats['总替换次数'], 2)
         restored = restore_text(result.text,
                                 parse_mapping_text(result.to_json()))

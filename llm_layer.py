@@ -27,7 +27,8 @@ import re
 import urllib.request
 from typing import List, Tuple
 
-from desensitize import Mapping, MaskResult, Desensitizer, SecureDesensitizer
+from desensitize import (Mapping, MaskResult, Desensitizer, SecureDesensitizer,
+                        build_alignment_mapping)
 
 
 class LLMConfig:
@@ -85,7 +86,7 @@ FULL_PROMPT_TEMPLATE = """你是一个严谨的法律文书脱敏专家。下面
 5. 机构名：政府监管机构及其简称（如"东海生态局"）、业主单位（如"XX发电厂"）、鉴定机构等规则层未覆盖的机构名称
 6. 地名：可据以定位案件的地域专名，如市县名、港口、岛屿、海域名称（注意：单独出现的"海""海域"等通用词不要替换）
 7. 其他敏感信息：账号、证件号、许可证/报告编号、船舶名称、特定私密信息等
-8. 管辖法院与仲裁机构名称（v5.5 新增）：合同管辖条款、仲裁条款、案件受理句中出现的具体法院/仲裁机构全称，
+8. 管辖法院与仲裁机构名称（v5.5 新增）：判决书/裁定书标题下方第一行的审理法院全称、合同管辖条款、仲裁条款、案件受理句中出现的具体法院/仲裁机构全称，
    如"杭州市西湖区人民法院""宁波海事法院""杭州仲裁委员会"——可据以定位案件，必须整体替换为
    [审理法院] 或 [仲裁机构]。注意：泛指司法机关的"法院"二字本身、以及司法解释来源的"最高人民法院"不要替换。
 
@@ -453,6 +454,8 @@ def full_desensitize(text: str, config: LLMConfig,
     stats_add: dict = {}
     total_new = 0
 
+    orig_info = dict(d._replaced)   # original -> (replacement, type)，规则层已知映射
+
     for pass_idx in range(max(1, passes)):
         prompt = build_full_prompt(current_text)
         response = call_llm(prompt, config)
@@ -477,18 +480,21 @@ def full_desensitize(text: str, config: LLMConfig,
         all_warnings.extend(det_warnings)
 
         for it in applied:
-            merged.append(Mapping(
-                original=it['original'],
-                replacement=it['replacement'],
-                type=it['type'],
-                count=it['count'],
-                order=len(merged) + 1,
-            ))
+            orig_info[it['original']] = (it['replacement'], it['type'])
             stats_add[it['type']] = stats_add.get(it['type'], 0) + it['count']
             total_new += 1
         current_text = new_text
 
-    merged = reorder_merged_mapping(merged, text)
+    # v5.6：用最终文本 ↔ 原文锚点对齐构建映射（顺序与占位符出现位置严格一致），
+    # 替代按规则/合并顺序拼装的映射（后者同占位符多值时顺序与文本出现顺序不一致，
+    # 导致 restore 把不同金额/人名串位）。自检不通过时回退旧的排序合并映射。
+    merged = build_alignment_mapping(text, current_text, orig_info)
+    if not merged:
+        merged = [Mapping(original=o, replacement=ph, type=typ,
+                          count=text.count(o), order=i)
+                  for i, (o, (ph, typ)) in enumerate(orig_info.items(), 1)
+                  if text.count(o) > 0]
+        merged = reorder_merged_mapping(merged, text)
 
     stats = dict(rule_result.stats)
     for typ, n in stats_add.items():
